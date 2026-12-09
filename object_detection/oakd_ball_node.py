@@ -28,6 +28,12 @@ What changes against the driver launch:
 * Recording. While the navigator records a drive (datasets/drive_*/ without
   END.json), raw frames (no boxes drawn) and their detections, exposure and
   depth are saved to <drive>/cam/ at the camera rate, for training and analysis.
+* Weak boxes. The network reports boxes down to TB4_OAKD_RECORD_CONF (0.10) and
+  all of them are recorded, but only boxes at or above the model's threshold
+  (0.3 in nn_base.json) are published, so the navigator sees exactly what it saw
+  before: the device's NMS is greedy by score, so a weaker box can never remove
+  a stronger one. The weak boxes are the material for an evolved accept() filter
+  scored offline against the lidar.
 
 Topics (as the driver launch): /oakd/nn/spatial_detections (vision_msgs/
 Detection3DArray; class_id is the label name, bbox in preview px, position in the
@@ -40,7 +46,9 @@ Settings (environment): TB4_OAKD_MODEL (blob name, default object_detection/
 DEFAULT_MODEL), TB4_OAKD_FPS (10), TB4_OAKD_SENSOR (13MP), TB4_OAKD_ISP (1/4),
 TB4_OAKD_AE_LIMIT_US (8000; 0 = no cap), TB4_OAKD_FOCUS (lens position 0-255;
 unset = autofocus), TB4_OAKD_DEPTH (320x240), TB4_OAKD_USB2 (1), TB4_OAKD_RECORD (1),
-TB4_OAKD_NN_THREADS (2; 1 frees shaves if the device reports it is short of them).
+TB4_OAKD_NN_THREADS (2; 1 frees shaves if the device reports it is short of them),
+TB4_OAKD_RECORD_CONF (0.10; the lowest confidence recorded; never above the
+published threshold).
 
 Pure helpers at the top are tested offline (tests/test_camera.py); depthai and
 ROS are imported only when the node runs.
@@ -145,6 +153,35 @@ def sensor_name(s):
     return "THE_" + s
 
 
+def device_conf(cfg):
+    """The network's own threshold: low enough for the recorded weak boxes while
+    recording, the published threshold otherwise."""
+    pub = cfg.nn_config["conf"]
+    return min(pub, cfg.record_conf) if cfg.record else pub
+
+
+def detection_rows(detections, labels, info, cam, depth=None):
+    """The network's detections -> [(row, raw)]: row is the dict recorded in frames.jsonl
+    (preview px, rounded), raw is (score, x, y, w, h, z) unrounded. depth (mm, aligned to
+    the preview's view) gives z, the 25th percentile over the box, or None."""
+    nw, nh = info["nn_input"]
+    pw, ph = info["preview"]
+    out = []
+    for d in detections:
+        x, y, w, h = nn_box_to_preview(d.xmin, d.ymin, d.xmax, d.ymax, nw, nh, info["letterbox"], pw, ph)
+        if w < 1 or h < 1:
+            continue
+        label = labels[d.label] if 0 <= d.label < len(labels) else str(d.label)
+        z = None
+        if depth is not None:
+            z = p25_over_box(depth, cam.depth_window(x, y, w, h, depth.shape[1], depth.shape[0]))
+        row = dict(label=label, conf=round(float(d.confidence), 3), x=round(x, 1), y=round(y, 1),
+                   w=round(w, 1), h=round(h, 1), edge=cam.on_edge(x, y, w, h),
+                   z=(round(z, 3) if z else None))
+        out.append((row, (float(d.confidence), x, y, w, h, z)))
+    return out
+
+
 def _env_size(s, default):
     try:
         w, h = s.lower().split("x")
@@ -166,6 +203,7 @@ class Config:
     usb2: bool = True
     record: bool = True
     nn_threads: int = 2
+    record_conf: float = 0.10
     nn_config: dict = field(default_factory=dict)
 
     @classmethod
@@ -184,6 +222,7 @@ class Config:
                    usb2=(env.get("TB4_OAKD_USB2", "1") != "0"),
                    record=(env.get("TB4_OAKD_RECORD", "1") != "0"),
                    nn_threads=int(env.get("TB4_OAKD_NN_THREADS") or 2),
+                   record_conf=float(env.get("TB4_OAKD_RECORD_CONF") or 0.10),
                    nn_config=load_nn_config(model))
 
 
@@ -231,7 +270,7 @@ def build_pipeline(cfg, blob_path=None, nn_input=None):
     if blob_path is not None:
         nn.setBlobPath(blob_path)
     c = cfg.nn_config
-    nn.setConfidenceThreshold(c["conf"])
+    nn.setConfidenceThreshold(device_conf(cfg))
     nn.setNumClasses(c["classes"])
     nn.setCoordinateSize(c["coordinates"])
     nn.setAnchors(c["anchors"])
@@ -279,7 +318,8 @@ def build_pipeline(cfg, blob_path=None, nn_input=None):
         out.link(x.input)
     isp_w, isp_h = cam.getIspSize()
     return p, dict(nn_input=(nw, nh), preview=(pw, ph), letterbox=lb, isp=(isp_w, isp_h),
-                   depth=tuple(cfg.depth_size), sensor=sensor_name(cfg.sensor), fps=cfg.fps)
+                   depth=tuple(cfg.depth_size), sensor=sensor_name(cfg.sensor), fps=cfg.fps,
+                   publish_conf=c["conf"], device_conf=device_conf(cfg))
 
 
 def camera_geometry(calib, info):
@@ -465,36 +505,26 @@ def run(cfg):
                         near = min(depths, key=lambda e: abs(e[0] - t)) if depths else None
                         arr = Detection3DArray()
                         stamp(arr, t)
-                        out = []
-                        for d in m.detections:
-                            x, y, w, h = nn_box_to_preview(d.xmin, d.ymin, d.xmax, d.ymax, nw, nh,
-                                                           info["letterbox"], pw, ph)
-                            if w < 1 or h < 1:
+                        dep = near[1] if near is not None and abs(near[0] - t) < 0.15 else None
+                        rows = detection_rows(m.detections, labels, info, cam, dep)
+                        for row, (score, x, y, w, h, z) in rows:
+                            if score < info["publish_conf"]:      # weak box: recorded, not published
                                 continue
-                            label = labels[d.label] if 0 <= d.label < len(labels) else str(d.label)
-                            z = None
-                            if near is not None and abs(near[0] - t) < 0.15:
-                                dep = near[1]
-                                z = p25_over_box(dep, cam.depth_window(x, y, w, h, dep.shape[1], dep.shape[0]))
                             px, py, pz = optical_point(cam, x, y, z) if z else (0.0, 0.0, 0.0)
                             det = Detection3D()
                             det.header = arr.header
                             hyp = ObjectHypothesisWithPose()
-                            hyp.hypothesis.class_id = label
-                            hyp.hypothesis.score = float(d.confidence)
+                            hyp.hypothesis.class_id = row["label"]
+                            hyp.hypothesis.score = score
                             hyp.pose.pose.position.x, hyp.pose.pose.position.y = float(px), float(py)
                             hyp.pose.pose.position.z = float(pz)
                             det.results.append(hyp)
                             det.bbox.center.position.x, det.bbox.center.position.y = float(x), float(y)
                             det.bbox.size.x, det.bbox.size.y = float(w), float(h)
                             arr.detections.append(det)
-                            out.append(dict(label=label, conf=round(float(d.confidence), 3), x=round(x, 1),
-                                            y=round(y, 1), w=round(w, 1), h=round(h, 1),
-                                            edge=cam.on_edge(x, y, w, h),
-                                            z=(round(z, 3) if z else None)))
                         pub_det.publish(arr)
                         if rec is not None:
-                            rec.dets(m.getSequenceNum(), out)
+                            rec.dets(m.getSequenceNum(), [row for row, _ in rows])
                     rclpy.spin_once(node, timeout_sec=0.0)
                     if not got:
                         if time.time() - last_frame_t > 5.0:

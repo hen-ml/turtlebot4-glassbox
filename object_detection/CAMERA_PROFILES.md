@@ -91,6 +91,13 @@ not a redeploy.
   camera frame with its detections, exposure and a small depth image to
   `<drive>/cam/`, for training and analysis. Expect roughly 1 MB/s at 10 fps.
   `TB4_OAKD_RECORD=0` turns this off.
+- **Weak boxes.** While recording, the network reports boxes down to
+  `TB4_OAKD_RECORD_CONF` (0.10) and every one is saved in `frames.jsonl`, but
+  only boxes at the model's threshold or above (0.3) are published. The
+  camera's NMS keeps the strongest box first, so a weak box never removes a
+  strong one: the navigator sees the same boxes as before. The weak boxes are
+  material for a filter tuned offline against the lidar. `meta.json` records
+  both thresholds (`pipeline.device_conf`, `pipeline.publish_conf`).
 
 The node's other settings, all optional and read from the environment:
 
@@ -103,6 +110,7 @@ The node's other settings, all optional and read from the environment:
 | `TB4_OAKD_SENSOR`, `TB4_OAKD_ISP` | 13MP, 1/4 | sensor mode and on-camera scaling (1052 x 780 before the preview) |
 | `TB4_OAKD_DEPTH` | 320x240 | size of the depth image sent over USB |
 | `TB4_OAKD_NN_THREADS` | 2 | inference threads; 1 frees shaves if the camera reports it is short of them |
+| `TB4_OAKD_RECORD_CONF` | 0.10 | lowest box confidence recorded (never above the published threshold) |
 | `TB4_OAKD_USB2` | 1 | keep the USB 2 limit the launch uses; 0 allows USB 3 |
 
 ## Bench session
@@ -152,6 +160,17 @@ What to look at:
   shorter exposure should both help at 1.0 rad/s.
 - **Stability.** Any `X_LINK` error is a reason to lower the frame rate before
   trying anything else.
+
+## At a desk first (optional)
+
+`devtools/oak_desk.py` runs the `wide43` pipeline on a laptop with the camera
+plugged in by USB: no robot, no ROS. It shows the preview with boxes (strong
+ones thick, weak ones thin and grey, cut-off ones red), the depth overlay, the
+frame rate and exposure, and a blur score on the ball's box; `e` cycles the
+exposure cap live. It checks the first three `wide43` items below, but not power
+or USB stability on the robot. It needs the GUI build of OpenCV
+(`opencv-python`, not `-headless`); `--headless 30` prints rates for 30 s
+without a window.
 
 ## Not yet checked on hardware
 

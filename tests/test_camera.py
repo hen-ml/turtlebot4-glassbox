@@ -181,6 +181,102 @@ class TestFrameRecorder(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(drive, "cam", "meta.json")))
 
 
+class TestWeakBoxes(unittest.TestCase):
+    """The node records boxes down to record_conf but publishes only the model's threshold."""
+
+    def cfg(self, **kw):
+        return OBN.Config(model="test", nn_config=OBN.load_nn_config("none"), **kw)
+
+    def test_device_threshold(self):
+        self.assertEqual(OBN.device_conf(self.cfg()), 0.10)
+        self.assertEqual(OBN.device_conf(self.cfg(record=False)), 0.3)     # nothing to record
+        self.assertEqual(OBN.device_conf(self.cfg(record_conf=0.5)), 0.3)  # never above published
+
+    def test_from_env(self):
+        c = OBN.Config.from_env({"TB4_OAKD_MODEL": "none", "TB4_OAKD_RECORD_CONF": "0.05"})
+        self.assertEqual(c.record_conf, 0.05)
+        self.assertEqual(OBN.Config.from_env({"TB4_OAKD_MODEL": "none"}).record_conf, 0.10)
+
+    def test_rows_keep_raw_score_for_the_publish_test(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("needs numpy")
+        info = dict(nn_input=(416, 416), preview=(416, 312), letterbox=OBN.letterbox(416, 312, 416, 416))
+        cam = CM.nominal_43(416, 312)
+        d = lambda conf, lab=32: _ns(xmin=0.4, ymin=0.4, xmax=0.5, ymax=0.5, confidence=conf, label=lab)
+        depth = np.full((240, 320), 1500, np.uint16)
+        rows = OBN.detection_rows([d(0.2996), d(0.12, 0), d(0.81), d(0.5, 999)],
+                                  OBN.load_nn_config("none")["labels"], info, cam, depth)
+        self.assertEqual([r["label"] for r, _ in rows], ["sports ball", "person", "sports ball", "999"])
+        self.assertEqual(rows[0][0]["conf"], 0.3)                # rounded in the record...
+        pub = [r for r, raw in rows if raw[0] >= 0.3]
+        self.assertEqual([r["conf"] for r in pub], [0.81, 0.5])  # ...but 0.2996 is not published
+        self.assertAlmostEqual(rows[0][0]["z"], 1.5)
+        self.assertAlmostEqual(rows[0][0]["y"], (0.45 * 416 - 52) , places=1)  # letterbox removed
+        self.assertIsNone(OBN.detection_rows([d(0.9)], ["a"] * 80, info, cam)[0][0]["z"])
+
+    @unittest.skipUnless(HAVE_DAI, "depthai not installed")
+    def test_pipeline_reports_both_thresholds(self):
+        _, info = OBN.build_pipeline(self.cfg(), blob_path=None, nn_input=(416, 416))
+        self.assertEqual((info["device_conf"], info["publish_conf"]), (0.10, 0.3))
+
+
+class TestDeskViewer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        s = importlib.util.spec_from_file_location("oak_desk", os.path.join(ROOT, "devtools", "oak_desk.py"))
+        cls.D = importlib.util.module_from_spec(s)
+        s.loader.exec_module(cls.D)
+
+    def test_rate_meter(self):
+        m = self.D.RateMeter(window=2.0)
+        self.assertEqual(m.rate(), 0.0)
+        for i in range(31):
+            m.tick(i * 0.1)
+        self.assertAlmostEqual(m.rate(), 10.0)               # only the last 2 s count
+
+    def test_exposure_cycle(self):
+        self.assertEqual(self.D.next_cap(8000), 16000)
+        self.assertEqual(self.D.next_cap(16000), 0)
+        self.assertEqual(self.D.next_cap(1234), 0)
+
+    def test_sharpness_and_draw(self):
+        try:
+            import numpy as np
+            import cv2
+        except ImportError:
+            self.skipTest("needs numpy + cv2")
+        img = np.zeros((312, 416, 3), np.uint8)
+        img[::4] = 255                                        # stripes: sharp
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (15, 15), 5)
+        box = (200, 150, 60, 60)
+        self.assertGreater(self.D.sharpness(gray, box), 10 * self.D.sharpness(blur, box))
+        self.assertIsNone(self.D.sharpness(gray, (2, 2, 4, 4)))
+        info = dict(preview=(416, 312), nn_input=(416, 416), letterbox=(1.0, 0.0, 52.0), isp=(1052, 780),
+                    sensor="THE_13_MP", publish_conf=0.3, device_conf=0.1)
+        cam = CM.nominal_43(416, 312)
+        rows = [dict(label="sports ball", conf=0.8, x=200, y=150, w=40, h=40, edge=False, z=1.2, sharp=55.0),
+                dict(label="person", conf=0.15, x=10, y=150, w=20, h=80, edge=True, z=None)]
+        out = self.D.draw(np.zeros((312, 416, 3), np.uint8), rows, cam, info, "status")
+        self.assertGreater(int(out.sum()), 0)
+        self.assertIn("published >= 0.30", self.D.describe(info, cam))
+        self.assertIn("letterboxed", self.D.describe(info, cam))
+
+    def test_args_override_env(self):
+        a = self.D.parse_args(["--fps", "15", "--isp", "1/3", "--ae-limit-us", "0", "--record-conf", "0.2"])
+        cfg = self.D.config_from_args(a)
+        self.assertEqual((cfg.fps, cfg.isp, cfg.ae_limit_us, cfg.record_conf, cfg.record), (15.0, (1, 3), 0, 0.2, True))
+
+    @unittest.skipUnless(HAVE_DAI, "depthai not installed")
+    def test_control_input_reaches_the_colour_camera(self):
+        cfg = OBN.Config(model="test", nn_config=OBN.load_nn_config("none"))
+        p, _ = OBN.build_pipeline(cfg, blob_path=None, nn_input=(416, 416))
+        self.D.add_control(p)
+        self.assertIn("XLinkIn", [n.getName() for n in p.getAllNodes()])
+
+
 @unittest.skipUnless(HAVE_DAI, "depthai not installed")
 class TestPipeline(unittest.TestCase):
     def cfg(self, **kw):
