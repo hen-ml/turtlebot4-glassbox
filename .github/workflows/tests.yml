@@ -63,5 +63,10 @@ jobs:
       - name: RUN_POLICY tests
         run: python tests/test_run_policy.py
 
+      # depthai is not installed here, so the pipeline-build tests skip themselves;
+      # the geometry, the node's helpers and the navigator's use of them all run.
+      - name: Camera geometry and camera node tests
+        run: python tests/test_camera.py
+
       - name: DSL smoke run against MockRobot
         run: python toyscript.py programs/push_ball_to_goal.toy

@@ -350,8 +350,9 @@ function camClick(e) {
   if (!_camLive) { backToLive(); return; }
   // click a detected object in the camera to drive to it (no typing)
   const rect = e.currentTarget.getBoundingClientRect();
-  const cx = (e.clientX - rect.left) * (416 / rect.width);   // -> 416 preview coords
-  const cy = (e.clientY - rect.top) * (416 / rect.height);
+  const pw = (lastState && lastState.cam_w) || 416, ph = (lastState && lastState.cam_h) || 416;
+  const cx = (e.clientX - rect.left) * (pw / rect.width);    // -> preview coords
+  const cy = (e.clientY - rect.top) * (ph / rect.height);
   const dets = (lastState && lastState.detections) || [];
   let hit = null, best = 1e9;
   for (const d of dets) {
