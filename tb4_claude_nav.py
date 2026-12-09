@@ -22,6 +22,7 @@ import os, json, math, time, threading, heapq, re, glob, subprocess
 import numpy as np
 import toyscript
 import capture_pose
+import camera_model
 import cv2
 import rclpy
 from rclpy.node import Node
@@ -147,15 +148,45 @@ CAM_FX        = capture_pose.PREVIEW_FX   # 579.45
 CAM_CX        = 215.86
 PREVIEW_PX    = 416       # the square preview YOLO runs on
 EDGE_PX       = 3         # a box within this many px of the preview border is cut off by the frame
+# The geometry in use (camera_model.LEGACY = the constants above). The camera node
+# object_detection/oakd_ball_node.py sends a 4:3 preview instead; _img_cb switches
+# to its geometry when the first frame of that size arrives (camera_model.for_frame).
+_cam = camera_model.LEGACY
 
 
-def _box_on_edge(x_px, y_px, w_px, h_px, size=PREVIEW_PX, margin=EDGE_PX):
+def _box_on_edge(x_px, y_px, w_px, h_px, size=PREVIEW_PX, margin=EDGE_PX, height=None):
     """True if a detection box touches the preview border. The object is cut off,
     so the box centre (bearing) and the depth over the box (range) are biased:
     on the robot 2026-11-26 a ball half out of frame read 1.38 m instead of 1.0 m
-    and PUSH_TO_GOAL declared 'at goal' from it."""
+    and PUSH_TO_GOAL declared 'at goal' from it. `size` is the preview width (and
+    height, unless `height` is given)."""
+    height = size if height is None else height
     return (x_px - w_px / 2.0 <= margin or x_px + w_px / 2.0 >= size - margin or
-            y_px - h_px / 2.0 <= margin or y_px + h_px / 2.0 >= size - margin)
+            y_px - h_px / 2.0 <= margin or y_px + h_px / 2.0 >= height - margin)
+
+
+def _use_camera_geometry(width, height, log=None):
+    """Switch the preview geometry when a frame of a new size arrives (camera node
+    started or stopped). Unknown sizes keep the current geometry, with a warning."""
+    global _cam
+    if (width, height) == (_cam.width, _cam.height):
+        return _cam
+    new = camera_model.for_frame(width, height)
+    if new is None:
+        if log is not None:
+            log.warning(f'camera: unknown preview size {width}x{height}; keeping {_cam.name}')
+        return _cam
+    _cam = new
+    _set(cam_profile=new.name, cam_w=new.width, cam_h=new.height)
+    msg = (f'camera geometry: {new.name} {new.width}x{new.height}, '
+           f'{math.degrees(new.hfov):.1f} x {math.degrees(new.vfov):.1f} deg (fx {new.fx:.1f})')
+    if log is not None:
+        log.info(msg)
+    else:
+        print('[camera] ' + msg)
+    return new
+
+
 DEPTH_TOPIC   = "/oakd/stereo/image_raw"   # raw stereo depth (16UC1 mm) for p25 distance
 IMG_REFRESH_HZ = 2.0       # 2 fps
 # ─────────────────────────────────────────────────────────────────────────────
@@ -227,6 +258,12 @@ _state = {
     "ball_mark":          None,   # last known ball position (odom x, y)
     "cam_lag":            None,   # s, camera frame capture -> detection arrival (last frame)
     "cam_lag_src":        None,   # 'stamp' (from the message) or 'assumed' (TB4_CAM_LAG)
+    "nn_frames":          0,      # detection messages received (one per processed camera frame,
+                                  # with or without detections): the detector's real frame rate
+    "nn_t_cap":           None,   # capture time of the last detection message
+    "cam_profile":        "legacy",   # preview geometry in use (camera_model)
+    "cam_w":              416,    # preview size the boxes refer to
+    "cam_h":              416,
     "push_from":          None,   # stance point on the goal↔ball line (odom x, y)
     "policy_belief":      None,   # RUN_POLICY controller's self-report {ball:[x,y] odom, age, mode}
     # Dataset recording (UI-controlled)
@@ -725,12 +762,12 @@ def _parse_color(text):
 
 def _detect_color(frame, x_px, y_px, w_px, h_px):
     """Dominant colour name of a detection box (centre 60%), snapped to the named
-    palette via nearest Lab. `frame` is BGR (cv2 order); box is in the 416 preview
-    frame. None if no frame / empty patch."""
+    palette via nearest Lab. `frame` is BGR (cv2 order); box is in the preview
+    frame (_cam). None if no frame / empty patch."""
     if frame is None:
         return None
     H, W = frame.shape[:2]
-    sx, sy = W / 416.0, H / 416.0
+    sx, sy = W / float(_cam.width), H / float(_cam.height)
     cx, cy = x_px * sx, y_px * sy
     hw, hh = w_px * sx * 0.30, h_px * sy * 0.30
     x0, x1 = max(0, int(cx - hw)), min(W, int(cx + hw))
@@ -911,6 +948,7 @@ class NavNode(Node):
             arr = np.frombuffer(bytes(msg.data), np.uint8).reshape(msg.height, msg.width, -1)
             if msg.encoding.lower() == 'rgb8':
                 arr = arr[:, :, ::-1]
+            _use_camera_geometry(int(msg.width), int(msg.height), self.get_logger())
             _set(frame_rgb=arr, img_t=time.time())
         except Exception as e:
             self.get_logger().warning(f'img: {e}')
@@ -924,8 +962,9 @@ class NavNode(Node):
             pass
 
     def _p25_depth(self, x_px, y_px, w_px, h_px, t=None):
-        """p25 of stereo depth (m) over the box; maps 416 preview -> depth via
-        center-square-crop geometry. None if no depth/too few valid pixels.
+        """p25 of stereo depth (m) over the box; maps preview -> depth with the
+        camera geometry in use (legacy: the 416 preview is the centre square of
+        the depth frame). None if no depth/too few valid pixels.
         With `t` (the detection's capture time) it reads the depth frame from
         that moment, not the newest one, which looks elsewhere while turning."""
         d = self._depth
@@ -936,11 +975,7 @@ class NavNode(Node):
         if d is None:
             return None
         H, W = d.shape
-        sc = H / 416.0; xoff = (W - H) / 2.0
-        cx = xoff + x_px * sc; cy = y_px * sc
-        hw = (w_px / 2.0) * sc; hh = (h_px / 2.0) * sc
-        x0 = max(0, int(cx - hw)); x1 = min(W, int(cx + hw))
-        y0 = max(0, int(cy - hh)); y1 = min(H, int(cy + hh))
+        x0, x1, y0, y1 = _cam.depth_window(x_px, y_px, w_px, h_px, W, H)
         v = d[y0:y1, x0:x1]; v = v[v > 0]
         if v.size < 10:
             return None
@@ -952,6 +987,7 @@ class NavNode(Node):
         comes from p25 of the stereo depth over the box (see _p25_depth)."""
         dets = []
         frame = _get('frame_rgb')
+        cam = _cam                                  # geometry of the preview the boxes refer to
         arrival = time.time()
         st = getattr(getattr(msg, 'header', None), 'stamp', None)
         stamp = (st.sec + st.nanosec * 1e-9) if st is not None and hasattr(st, 'sec') else None
@@ -972,10 +1008,10 @@ class NavNode(Node):
             except (ValueError, IndexError):
                 label = cid
             # depthai stuffs the 2D pixel bbox into Detection3D.bbox (center +
-            # size, in the 416×416 preview frame) — use it for the image overlay.
+            # size, in preview pixels: 416x416 legacy, 4:3 from oakd_ball_node).
             bc, bs = det.bbox.center.position, det.bbox.size
             x_px=float(bc.x); y_px=float(bc.y); w_px=float(bs.x); h_px=float(bs.y)
-            bearing = -math.atan((x_px - CAM_CX) / CAM_FX)   # real preview intrinsics
+            bearing = cam.bearing(x_px)                   # real preview intrinsics
             sc = _scan_hist.nearest(t_cap)[1]
             ld = _lidar_range_at_bearing(sc if sc is not None else _get("scan"), bearing)
             p25 = self._p25_depth(x_px, y_px, w_px, h_px, t=t_cap)
@@ -1001,11 +1037,15 @@ class NavNode(Node):
                 p25_dist=(float(p25) if p25 is not None else None),
                 x_px=float(bc.x), y_px=float(bc.y),
                 w_px=float(bs.x), h_px=float(bs.y),
-                edge=_box_on_edge(x_px, y_px, w_px, h_px),   # cut off by the frame: biased
+                edge=_box_on_edge(x_px, y_px, w_px, h_px, size=cam.width, height=cam.height),  # cut off: biased
                 color=(_detect_color(frame, x_px, y_px, w_px, h_px) if label != 'person' else None),
+                fx=cam.fx,                           # preview focal length (px): box width -> angular size
             ))
         capture_pose.place(dets, pose_cap, t_cap, cap_src,   # odom point per sighting, fixed from now on;
                            cam_x=capture_pose.CAM_X)         # x_loc/y_loc are relative to the camera
+        with _lock:
+            _state['nn_frames'] += 1
+            _state['nn_t_cap'] = t_cap
         _set(detections=dets, cam_lag=round(arrival - t_cap, 3), cam_lag_src=cap_src)
 
     def _odom_cb(self, msg: Odometry):
@@ -2403,6 +2443,11 @@ def get_state():
             'cam_ok':       (_hnow - _state['img_t'])  < 3.0,
             'cam_lag':      _state['cam_lag'],
             'cam_lag_src':  _state['cam_lag_src'],
+            'nn_frames':    _state['nn_frames'],
+            'nn_t_cap':     _state['nn_t_cap'],
+            'cam_profile':  _state['cam_profile'],
+            'cam_w':        _state['cam_w'],
+            'cam_h':        _state['cam_h'],
             'lidar_ok':     (_hnow - _state['scan_t']) < 3.0,
             'base_ok':      (_hnow - _state['odom_t']) < 2.0,
             'destination':  _state['destination'],

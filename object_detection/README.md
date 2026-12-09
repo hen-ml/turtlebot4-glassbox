@@ -28,6 +28,13 @@ To run a different detector without changing Git files, pass `TB4_OAKD_MODEL`:
 TB4_OAKD_MODEL=yolov8s_416_fixed_6shave bash object_detection/run_oakd.sh
 ```
 
+## Camera Profiles
+
+How the camera runs (`legacy`, the default; `fast`; or `wide43`, the whole 4:3 sensor
+through `oakd_ball_node.py`) is chosen with `TB4_OAKD_PROFILE` or the one line in
+`DEFAULT_PROFILE`. See [`CAMERA_PROFILES.md`](CAMERA_PROFILES.md) for switching,
+rollback and the bench session that compares them.
+
 ## Config Generation at Launch
 
 `nn_base.json` defines the shared decode parameters (the COCO-80 label list, anchors, and thresholds).

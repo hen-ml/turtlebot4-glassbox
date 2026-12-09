@@ -70,19 +70,42 @@ def write_nn_config():
     return out
 
 
-def generate_launch_description():
+PROFILES = ("legacy", "fast")
+
+
+def profile():
+    """Driver profile (TB4_OAKD_PROFILE, default legacy). `wide43` is not a driver
+    profile: run_oakd.sh starts object_detection/oakd_ball_node.py for it instead."""
+    p = (os.environ.get("TB4_OAKD_PROFILE") or "legacy").strip()
+    if p not in PROFILES:
+        raise RuntimeError("TB4_OAKD_PROFILE=%r: this launch runs %s (wide43 runs oakd_ball_node.py)"
+                           % (p, ", ".join(PROFILES)))
+    return p
+
+
+def driver_params(prof="legacy", fps=None):
+    """depthai_ros_driver parameters for a profile (no NN config path; see below).
+
+    legacy: the study configuration, unchanged.
+    fast:   the same driver with the traffic the navigator never reads removed, so
+            the frame rate can rise: the full 1280x720 colour image is not
+            published (rgb.i_publish_topic False; the navigator reads only the
+            preview, which stays), and colour + stereo run at TB4_OAKD_FPS
+            (default 8). Uses only parameters the legacy profile already sets.
+            Depth is still full size: this driver's depth-size parameters are not
+            verified here, so watch X_LINK errors on the bench before going higher.
+    """
     # Bandwidth/stability-first config (per Gemini): the VPU was choking the
     # USB XLink (nn_pt crash + sys_logger_queue spam, no detection data). Slash
     # everything leaving the camera — low fps, low-bandwidth MJPEG, USB2, no
     # diagnostics/passthrough. Spatial YOLO at ~10 fps is plenty for nav.
-    params = [{
+    params = {
         'camera.i_pipeline_type': 'RGBD',          # stereo+rgb so spatial NN has depth
         'camera.i_nn_type': 'spatial',
         'camera.i_enable_imu': False,
         'camera.i_enable_ir': False,
         'camera.i_usb_speed': 'HIGH',              # force USB2 — stable; rules out USB3 downgrade/brownout
         'camera.i_enable_diagnostics': False,      # kill the sys_logger_queue stream that was X_LINK_ERROR-spamming
-        'nn.i_nn_config_path': write_nn_config(),  # generated at launch; TB4_OAKD_MODEL picks the blob
         'nn.i_num_inference_threads': 2,   # pipeline 2 inferences (5 shaves x 2 = device's 10)
                                                             # — newer/stronger model than YOLOv4-tiny, same 416 input + bandwidth.
         'nn.i_enable_passthrough': False,          # nn_pt passthrough stream SIGABRTs the pipeline
@@ -96,7 +119,19 @@ def generate_launch_description():
         'rgb.i_publish_topic': True,
         'stereo.i_fps': 2.0,                         # depth is the USB2 bandwidth hog; only feeds per-detection p25 distance, so 2fps is plenty and far more stable
         'stereo.i_low_bandwidth': False,            # depth can stay compressed; it doesn't feed the NN image
-    }]
+    }
+    if prof == "fast":
+        fps = float(fps if fps is not None else (os.environ.get("TB4_OAKD_FPS") or 8.0))
+        params.update({'rgb.i_fps': fps, 'stereo.i_fps': fps, 'rgb.i_publish_topic': False})
+    return params
+
+
+def generate_launch_description():
+    prof = profile()
+    print("[oakd] profile   : %s" % prof)
+    params = [dict(driver_params(prof), **{
+        'nn.i_nn_config_path': write_nn_config(),  # generated at launch; TB4_OAKD_MODEL picks the blob
+    })]
     container = ComposableNodeContainer(
         name='oakd_container',
         namespace='',

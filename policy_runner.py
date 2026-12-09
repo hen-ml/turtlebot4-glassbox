@@ -239,7 +239,8 @@ def run(path, get, set_, node, live_det, check, goal=None, max_time=90.0, name="
                 if d_cap is not None:
                     cap["dist"] = float(d_cap)
                 if ESTIMATE_BALL_R:
-                    sizer.add(dict(w_px=det.get("w_px"), dist=cap.get("dist"), edge=det.get("edge")))
+                    sizer.add(dict(w_px=det.get("w_px"), dist=cap.get("dist"), edge=det.get("edge"),
+                                   fx=det.get("fx")))
                 ball_r = sizer.radius()
                 c = ball_in_robot_frame(cap, ball_r=ball_r)  # centre, robot frame at capture
                 pose_cap = det.get("pose_cap") or (ox, oy, oyaw)

@@ -18,6 +18,16 @@ export FASTRTPS_DEFAULT_PROFILES_FILE="$ROOT/fastdds_no_shm.xml"
 #   Environment=TB4_OAKD_MODEL=yolov8s_416_fixed_6shave
 # to tb4-oakd.service (see object_detection/YOLOV8S_SWAP.md).
 MODEL="${TB4_OAKD_MODEL:-$(cat "$ROOT/object_detection/DEFAULT_MODEL")}"
+# Camera profile (object_detection/CAMERA_PROFILES.md): legacy (default) and fast
+# run the depthai_ros_driver launch; wide43 runs object_detection/oakd_ball_node.py.
+# The navigator's camera self-heal relaunches run_oakd.sh with ITS environment, so
+# set TB4_OAKD_PROFILE for both units (or edit DEFAULT_PROFILE on the robot).
+PROFILE="${TB4_OAKD_PROFILE:-$(cat "$ROOT/object_detection/DEFAULT_PROFILE" 2>/dev/null || echo legacy)}"
+export TB4_OAKD_PROFILE="$PROFILE"
+case "$PROFILE" in
+    legacy|fast|wide43) ;;
+    *) echo "error: TB4_OAKD_PROFILE=$PROFILE (legacy, fast or wide43)" >&2; exit 1 ;;
+esac
 if [ ! -f "$ROOT/object_detection/$MODEL.blob" ]; then
     echo "error: object_detection/$MODEL.blob is missing." >&2
     echo "       Fetch the model blobs first:  bash object_detection/download_models.sh" >&2
@@ -26,5 +36,9 @@ fi
 # Clear any stale container so the USB handle is free (OAK needs ~12s to release).
 pkill -9 -f oakd_rgbd.launch 2>/dev/null || true
 pkill -9 -f component_container 2>/dev/null || true
+pkill -9 -f oakd_ball_node.py 2>/dev/null || true   # one camera owner, whatever ran before
 sleep 12
+if [ "$PROFILE" = wide43 ]; then
+    exec python3 "$ROOT/object_detection/oakd_ball_node.py"
+fi
 exec ros2 launch "$ROOT/object_detection/oakd_rgbd.launch.py"

@@ -191,17 +191,20 @@ class BallSizer:
 
     def add(self, det):
         """Take one sighting (needs w_px and dist; skips edge boxes). Returns the
-        diameter estimate used, or None if the sighting was skipped."""
+        diameter estimate used, or None if the sighting was skipped. A sighting's
+        own `fx` (the preview's focal length, set by the navigator) overrides the
+        default, so the 4:3 camera node's preview sizes the ball correctly."""
         try:
             w, d = det.get("w_px"), det.get("dist")
             if w is None or d is None or det.get("edge"):
                 return None
             w, d = float(w), float(d)
+            fx = float(det.get("fx") or self.fx)
         except (TypeError, ValueError, AttributeError):
             return None
         if not (self.rng[0] <= d <= self.rng[1]) or w < self.min_w:
             return None
-        dia = w * d / (self.box_k * self.fx)
+        dia = w * d / (self.box_k * fx)
         self.estimates.append(dia)
         return dia
 
